@@ -103,6 +103,44 @@ def _init_db() -> None:
             )
         """)
 
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS platform_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                gateway_url TEXT NOT NULL,
+                polling_interval_sec INTEGER NOT NULL,
+                passive_enumeration INTEGER NOT NULL DEFAULT 1,
+                manual_target_selection INTEGER NOT NULL DEFAULT 1,
+                revision INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS report_history (
+                id TEXT PRIMARY KEY,
+                filename TEXT NOT NULL,
+                report_type TEXT NOT NULL,
+                range_filter TEXT NOT NULL,
+                format TEXT NOT NULL,
+                targets_label TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                content TEXT NOT NULL
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS report_schedules (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                report_type TEXT NOT NULL,
+                format TEXT NOT NULL,
+                cadence TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            )
+        """)
+
         # Seed default automation jobs if empty (disabled by default until operator enables)
         cur = conn.execute("SELECT COUNT(*) FROM automation_jobs")
         if cur.fetchone()[0] == 0:
@@ -116,6 +154,20 @@ def _init_db() -> None:
                 ("job-dns-google", "Public DNS Reachability (8.8.8.8)", "8.8.8.8", "icmp_ping", 120, 0, None, "idle", 0),
                 ("job-tcp-web", "HTTPS Port 443 Handshake Check", "1.1.1.1", "tcp_probe", 180, 0, None, "idle", 0),
             ])
+
+        # Seed default singleton platform settings baseline if empty
+        if conn.execute("SELECT COUNT(*) FROM platform_settings").fetchone()[0] == 0:
+            conn.execute("""
+                INSERT INTO platform_settings (id, gateway_url, polling_interval_sec, passive_enumeration, manual_target_selection, revision, updated_at)
+                VALUES (1, 'http://127.0.0.1:8000', 5, 1, 1, 1, NULL)
+            """)
+
+        # Seed default scheduled report digest if empty
+        if conn.execute("SELECT COUNT(*) FROM report_schedules").fetchone()[0] == 0:
+            conn.execute("""
+                INSERT INTO report_schedules (id, title, report_type, format, cadence, enabled, created_at)
+                VALUES ('sched-default-1', 'Daily Executive Digest', 'exec_summary', 'json', 'daily_08utc', 1, ?)
+            """, (_utc_now(),))
 
         conn.commit()
 

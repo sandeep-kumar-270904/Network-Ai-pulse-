@@ -38,18 +38,28 @@ from core.engines import (
     clear_events,
     compute_global_health,
     create_automation_job,
+    create_report_schedule,
     delete_automation_job,
     delete_inventory_node,
+    delete_report_entry,
+    delete_report_schedule,
     execute_performance_benchmark,
     get_analytics_summary,
     get_automation_jobs,
     get_events,
     get_inventory_nodes,
+    get_platform_settings,
+    get_report_history,
+    get_report_schedules,
+    reset_platform_settings,
     run_ai_anomaly_analysis,
     run_automation_job_now,
+    save_platform_settings,
+    save_report_entry,
     set_anomaly_false_positive,
     tick_automation_scheduler,
     toggle_automation_job,
+    toggle_report_schedule,
     update_event_state,
 )
 
@@ -771,4 +781,119 @@ def create_inventory_node(req: InventoryNodeCreate) -> Dict[str, Any]:
 @app.delete("/api/inventory/{node_id}", tags=["Inventory"])
 def remove_inventory_node(node_id: str) -> Dict[str, Any]:
     ok = delete_inventory_node(node_id)
+    return {"status": "ok" if ok else "not_found", "timestamp": _utc_now()}
+
+
+# ---------------------------------------------------------------------------
+# Platform Settings Routes
+# ---------------------------------------------------------------------------
+class PlatformSettingsUpdate(BaseModel):
+    gateway_url: str
+    polling_interval_sec: int = Field(default=5, ge=2, le=30)
+    passive_enumeration: bool = True
+    manual_target_selection: bool = True
+
+
+@app.get("/api/settings", tags=["Settings"])
+def read_platform_settings() -> Dict[str, Any]:
+    return {"status": "ok", "timestamp": _utc_now(), "settings": get_platform_settings()}
+
+
+@app.put("/api/settings", tags=["Settings"])
+def write_platform_settings(req: PlatformSettingsUpdate) -> Dict[str, Any]:
+    try:
+        settings = save_platform_settings(
+            gateway_url=req.gateway_url,
+            polling_interval_sec=req.polling_interval_sec,
+            passive_enumeration=req.passive_enumeration,
+            manual_target_selection=req.manual_target_selection,
+        )
+        return {"status": "ok", "timestamp": _utc_now(), "settings": settings}
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"status": "error", "message": str(exc), "timestamp": _utc_now()})
+
+
+@app.post("/api/settings/reset", tags=["Settings"])
+def restore_default_platform_settings() -> Dict[str, Any]:
+    settings = reset_platform_settings()
+    return {"status": "ok", "timestamp": _utc_now(), "settings": settings}
+
+
+# ---------------------------------------------------------------------------
+# Reports History & Scheduled Delivery Routes
+# ---------------------------------------------------------------------------
+class ReportHistoryCreate(BaseModel):
+    filename: str
+    reportType: str
+    range: str
+    format: str
+    targetsLabel: str
+    sizeBytes: int = Field(ge=0)
+    content: str = ""
+
+
+class ReportScheduleCreate(BaseModel):
+    title: str
+    reportType: str
+    format: str
+    cadence: str
+
+
+class ReportScheduleToggle(BaseModel):
+    enabled: bool
+
+
+@app.get("/api/reports/history", tags=["Reports"])
+def list_report_history(limit: int = 25) -> Dict[str, Any]:
+    return {"status": "ok", "timestamp": _utc_now(), "history": get_report_history(limit=limit)}
+
+
+@app.post("/api/reports/history", tags=["Reports"])
+def add_report_history(req: ReportHistoryCreate) -> Dict[str, Any]:
+    entry = save_report_entry(
+        filename=req.filename,
+        report_type=req.reportType,
+        range_filter=req.range,
+        fmt=req.format,
+        targets_label=req.targetsLabel,
+        size_bytes=req.sizeBytes,
+        content=req.content,
+    )
+    return {"status": "ok", "timestamp": _utc_now(), "entry": entry}
+
+
+@app.delete("/api/reports/history/{report_id}", tags=["Reports"])
+def remove_report_history(report_id: str) -> Dict[str, Any]:
+    ok = delete_report_entry(report_id)
+    return {"status": "ok" if ok else "not_found", "timestamp": _utc_now()}
+
+
+@app.get("/api/reports/schedules", tags=["Reports"])
+def list_report_schedules() -> Dict[str, Any]:
+    return {"status": "ok", "timestamp": _utc_now(), "schedules": get_report_schedules()}
+
+
+@app.post("/api/reports/schedules", tags=["Reports"])
+def add_report_schedule(req: ReportScheduleCreate) -> Dict[str, Any]:
+    try:
+        schedule = create_report_schedule(
+            title=req.title,
+            report_type=req.reportType,
+            fmt=req.format,
+            cadence=req.cadence,
+        )
+        return {"status": "ok", "timestamp": _utc_now(), "schedule": schedule}
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"status": "error", "message": str(exc), "timestamp": _utc_now()})
+
+
+@app.patch("/api/reports/schedules/{schedule_id}", tags=["Reports"])
+def set_report_schedule_state(schedule_id: str, req: ReportScheduleToggle) -> Dict[str, Any]:
+    ok = toggle_report_schedule(schedule_id, req.enabled)
+    return {"status": "ok" if ok else "not_found", "timestamp": _utc_now(), "enabled": req.enabled}
+
+
+@app.delete("/api/reports/schedules/{schedule_id}", tags=["Reports"])
+def remove_report_schedule(schedule_id: str) -> Dict[str, Any]:
+    ok = delete_report_schedule(schedule_id)
     return {"status": "ok" if ok else "not_found", "timestamp": _utc_now()}

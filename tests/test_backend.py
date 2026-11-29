@@ -603,3 +603,204 @@ class TestPhase4ListScalabilityAndAlerts:
         inv = eng.get_inventory_nodes()
         assert len(inv) >= 2
         assert any("latency_ms" in n and "last_seen" in n for n in inv)
+
+
+class TestPlatformSettingsAndReportsPersistence:
+    """Tests for SQLite persistence and FastAPI endpoints covering Platform Settings and Reports."""
+
+    def test_platform_settings_crud_validation_and_reset(self, tmp_path, monkeypatch):
+        import core.diagnostics as diag
+        import core.engines as eng
+        from backend.main import (
+            PlatformSettingsUpdate,
+            read_platform_settings,
+            restore_default_platform_settings,
+            write_platform_settings,
+        )
+
+        temp_db = tmp_path / "settings_persist.db"
+        monkeypatch.setattr(diag, "DB_PATH", temp_db)
+        monkeypatch.setattr(eng, "DB_PATH", temp_db)
+        diag._init_db()
+
+        initial = read_platform_settings()
+        assert initial["status"] == "ok"
+        assert initial["settings"]["gateway_url"] == "http://127.0.0.1:8000"
+        assert initial["settings"]["polling_interval_sec"] == 5
+        assert initial["settings"]["revision"] == 1
+        assert initial["settings"]["updated_at"] is None
+
+        updated = write_platform_settings(
+            PlatformSettingsUpdate(
+                gateway_url="http://127.0.0.1:9000/",
+                polling_interval_sec=15,
+                passive_enumeration=False,
+                manual_target_selection=True,
+            )
+        )
+        assert updated["status"] == "ok"
+        assert updated["settings"]["gateway_url"] == "http://127.0.0.1:9000"
+        assert updated["settings"]["polling_interval_sec"] == 15
+        assert updated["settings"]["passive_enumeration"] is False
+        assert updated["settings"]["revision"] == 2
+        assert updated["settings"]["updated_at"] is not None
+
+        bad = write_platform_settings(
+            PlatformSettingsUpdate(
+                gateway_url="ftp://invalid.local",
+                polling_interval_sec=5,
+                passive_enumeration=True,
+                manual_target_selection=True,
+            )
+        )
+        assert bad.status_code == 400
+
+        reset_res = restore_default_platform_settings()
+        assert reset_res["status"] == "ok"
+        assert reset_res["settings"]["gateway_url"] == "http://127.0.0.1:8000"
+        assert reset_res["settings"]["polling_interval_sec"] == 5
+        assert reset_res["settings"]["passive_enumeration"] is True
+        assert reset_res["settings"]["revision"] == 3
+
+    def test_reports_history_and_schedules_lifecycle(self, tmp_path, monkeypatch):
+        import core.diagnostics as diag
+        import core.engines as eng
+        from backend.main import (
+            ReportHistoryCreate,
+            ReportScheduleCreate,
+            ReportScheduleToggle,
+            add_report_history,
+            add_report_schedule,
+            list_report_history,
+            list_report_schedules,
+            remove_report_history,
+            remove_report_schedule,
+            set_report_schedule_state,
+        )
+
+        temp_db = tmp_path / "reports_persist.db"
+        monkeypatch.setattr(diag, "DB_PATH", temp_db)
+        monkeypatch.setattr(eng, "DB_PATH", temp_db)
+        diag._init_db()
+
+        initial_scheds = list_report_schedules()["schedules"]
+        assert len(initial_scheds) == 1
+        assert initial_scheds[0]["id"] == "sched-default-1"
+
+        created_rep = add_report_history(
+            ReportHistoryCreate(
+                filename="netpulse_executive_summary_1h.json",
+                reportType="exec_summary",
+                range="1h",
+                format="json",
+                targetsLabel="All targets",
+                sizeBytes=128,
+                content='{"ok": true}',
+            )
+        )
+        assert created_rep["status"] == "ok"
+        rep_id = created_rep["entry"]["id"]
+
+        hist_list = list_report_history()["history"]
+        assert len(hist_list) == 1
+        assert hist_list[0]["filename"] == "netpulse_executive_summary_1h.json"
+
+        assert remove_report_history(rep_id)["status"] == "ok"
+        assert len(list_report_history()["history"]) == 0
+
+        created_sched = add_report_schedule(
+            ReportScheduleCreate(
+                title="Latency Telemetry",
+                reportType="latency_audit",
+                format="csv",
+                cadence="hourly",
+            )
+        )
+        assert created_sched["status"] == "ok"
+        sched_id = created_sched["schedule"]["id"]
+
+        toggled = set_report_schedule_state(sched_id, ReportScheduleToggle(enabled=False))
+        assert toggled["status"] == "ok"
+        assert toggled["enabled"] is False
+
+        assert remove_report_schedule(sched_id)["status"] == "ok"
+        assert all(s["id"] != sched_id for s in list_report_schedules()["schedules"])
+
+    def test_http_roundtrip_settings_and_reports(self, tmp_path, monkeypatch):
+        from fastapi.testclient import TestClient
+        import core.diagnostics as diag
+        import core.engines as eng
+        from backend.main import app
+
+        temp_db = tmp_path / "http_persist.db"
+        monkeypatch.setattr(diag, "DB_PATH", temp_db)
+        monkeypatch.setattr(eng, "DB_PATH", temp_db)
+        diag._init_db()
+
+        with TestClient(app) as client:
+            r_get = client.get("/api/settings")
+            assert r_get.status_code == 200
+            assert r_get.json()["settings"]["polling_interval_sec"] == 5
+
+            r_put = client.put(
+                "/api/settings",
+                json={
+                    "gateway_url": "http://127.0.0.1:8000",
+                    "polling_interval_sec": 10,
+                    "passive_enumeration": True,
+                    "manual_target_selection": False,
+                },
+            )
+            assert r_put.status_code == 200
+            assert r_put.json()["settings"]["polling_interval_sec"] == 10
+            assert r_put.json()["settings"]["revision"] == 2
+
+            r_bad = client.put(
+                "/api/settings",
+                json={
+                    "gateway_url": "http://127.0.0.1:8000",
+                    "polling_interval_sec": 99,
+                    "passive_enumeration": True,
+                    "manual_target_selection": True,
+                },
+            )
+            assert r_bad.status_code == 422
+
+            r_reset = client.post("/api/settings/reset", json={})
+            assert r_reset.status_code == 200
+            assert r_reset.json()["settings"]["polling_interval_sec"] == 5
+            assert r_reset.json()["settings"]["manual_target_selection"] is True
+
+            r_sched = client.post(
+                "/api/reports/schedules",
+                json={
+                    "title": "Latency Telemetry",
+                    "reportType": "latency_audit",
+                    "format": "csv",
+                    "cadence": "hourly",
+                },
+            )
+            assert r_sched.status_code == 200
+            sid = r_sched.json()["schedule"]["id"]
+
+            r_toggle = client.patch(f"/api/reports/schedules/{sid}", json={"enabled": False})
+            assert r_toggle.status_code == 200
+            assert r_toggle.json()["enabled"] is False
+
+            r_rep = client.post(
+                "/api/reports/history",
+                json={
+                    "filename": "netpulse_latency_telemetry_1h.csv",
+                    "reportType": "latency_audit",
+                    "range": "1h",
+                    "format": "csv",
+                    "targetsLabel": "All targets",
+                    "sizeBytes": 42,
+                    "content": "id,target\r\n1,8.8.8.8",
+                },
+            )
+            assert r_rep.status_code == 200
+            rid = r_rep.json()["entry"]["id"]
+            assert any(h["id"] == rid for h in client.get("/api/reports/history").json()["history"])
+            assert client.delete(f"/api/reports/history/{rid}").status_code == 200
+            assert client.delete(f"/api/reports/schedules/{sid}").status_code == 200

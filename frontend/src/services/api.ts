@@ -431,3 +431,158 @@ export const deleteInventoryNode = async (nodeId: string): Promise<boolean> => {
     return false;
   }
 };
+
+// Platform Settings (SQLite-persisted)
+export interface PlatformSettingsPayload {
+  gateway_url: string;
+  polling_interval_sec: number;
+  passive_enumeration: boolean;
+  manual_target_selection: boolean;
+  revision: number;
+  updated_at: string | null;
+}
+
+export const fetchPlatformSettings = async (): Promise<{
+  settings: PlatformSettingsPayload | null;
+  error: string | null;
+}> => {
+  try {
+    const res = await apiClient.get('/api/settings');
+    return { settings: res.data?.settings || null, error: null };
+  } catch (err: unknown) {
+    return { settings: null, error: extractAxiosError(err, 'Failed to load platform settings') };
+  }
+};
+
+export const updatePlatformSettings = async (payload: {
+  gateway_url: string;
+  polling_interval_sec: number;
+  passive_enumeration: boolean;
+  manual_target_selection: boolean;
+}): Promise<{ settings: PlatformSettingsPayload | null; error: string | null }> => {
+  try {
+    const res = await apiClient.put('/api/settings', payload);
+    return { settings: res.data?.settings || null, error: null };
+  } catch (err: unknown) {
+    return { settings: null, error: extractAxiosError(err, 'Failed to save platform settings') };
+  }
+};
+
+export const resetPlatformSettings = async (): Promise<{
+  settings: PlatformSettingsPayload | null;
+  error: string | null;
+}> => {
+  try {
+    const res = await apiClient.post('/api/settings/reset', {});
+    return { settings: res.data?.settings || null, error: null };
+  } catch (err: unknown) {
+    return { settings: null, error: extractAxiosError(err, 'Failed to reset platform settings') };
+  }
+};
+
+// Reports History & Schedules (SQLite-persisted)
+export interface ReportHistoryEntryPayload {
+  id: string;
+  filename: string;
+  reportType: 'exec_summary' | 'latency_audit' | 'inventory_topology';
+  range: '15m' | '1h' | '6h' | '24h' | '7d' | 'all';
+  format: 'json' | 'csv';
+  targetsLabel: string;
+  sizeBytes: number;
+  createdAt: string;
+  content: string;
+}
+
+export interface ReportSchedulePayload {
+  id: string;
+  title: string;
+  reportType: 'exec_summary' | 'latency_audit' | 'inventory_topology';
+  format: 'json' | 'csv';
+  cadence: 'hourly' | 'daily_08utc' | 'weekly_mon';
+  enabled: boolean;
+  createdAt: string;
+}
+
+export const fetchReportHistory = async (
+  limit: number = 25
+): Promise<{ history: ReportHistoryEntryPayload[]; error: string | null }> => {
+  try {
+    const res = await apiClient.get(`/api/reports/history?limit=${limit}`);
+    return { history: res.data?.history || [], error: null };
+  } catch (err: unknown) {
+    return { history: [], error: extractAxiosError(err, 'Failed to load report history') };
+  }
+};
+
+export const createReportHistoryEntry = async (payload: {
+  filename: string;
+  reportType: string;
+  range: string;
+  format: string;
+  targetsLabel: string;
+  sizeBytes: number;
+  content: string;
+}): Promise<{ entry: ReportHistoryEntryPayload | null; error: string | null }> => {
+  try {
+    const res = await apiClient.post('/api/reports/history', payload);
+    return { entry: res.data?.entry || null, error: null };
+  } catch (err: unknown) {
+    return { entry: null, error: extractAxiosError(err, 'Failed to persist report history') };
+  }
+};
+
+export const deleteReportHistoryEntry = async (reportId: string): Promise<boolean> => {
+  try {
+    await apiClient.delete(`/api/reports/history/${encodeURIComponent(reportId)}`);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+export const fetchReportSchedules = async (): Promise<{
+  schedules: ReportSchedulePayload[];
+  error: string | null;
+}> => {
+  try {
+    const res = await apiClient.get('/api/reports/schedules');
+    return { schedules: res.data?.schedules || [], error: null };
+  } catch (err: unknown) {
+    return { schedules: [], error: extractAxiosError(err, 'Failed to load report schedules') };
+  }
+};
+
+export const createReportSchedule = async (payload: {
+  title: string;
+  reportType: string;
+  format: string;
+  cadence: string;
+}): Promise<{ schedule: ReportSchedulePayload | null; error: string | null }> => {
+  try {
+    const res = await apiClient.post('/api/reports/schedules', payload);
+    return { schedule: res.data?.schedule || null, error: null };
+  } catch (err: unknown) {
+    return { schedule: null, error: extractAxiosError(err, 'Failed to create report schedule') };
+  }
+};
+
+export const toggleReportSchedule = async (
+  scheduleId: string,
+  enabled: boolean
+): Promise<boolean> => {
+  try {
+    await apiClient.patch(`/api/reports/schedules/${encodeURIComponent(scheduleId)}`, { enabled });
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+export const deleteReportSchedule = async (scheduleId: string): Promise<boolean> => {
+  try {
+    await apiClient.delete(`/api/reports/schedules/${encodeURIComponent(scheduleId)}`);
+    return true;
+  } catch {
+    return false;
+  }
+};

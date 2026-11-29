@@ -13,12 +13,20 @@ import {
   CheckCircle2,
 } from 'lucide-react';
 import {
+  createReportHistoryEntry,
+  createReportSchedule,
+  deleteReportSchedule,
   fetchAnalyticsSummary,
   fetchDiagnosticHistory,
   fetchDynamicTopology,
   fetchInventoryNodes,
   fetchNetworkEnv,
+  fetchReportHistory,
+  fetchReportSchedules,
   fetchSystemInfo,
+  ReportHistoryEntryPayload,
+  ReportSchedulePayload,
+  toggleReportSchedule,
 } from '../services/api';
 import { TimeRangeOption } from '../components/layout/TopBar';
 import { StatusChip } from '../components/ui/StatusChip';
@@ -37,27 +45,8 @@ type ReportRange = '15m' | '1h' | '6h' | '24h' | '7d' | 'all';
 type ReportFormat = 'json' | 'csv';
 type ScheduleCadence = 'hourly' | 'daily_08utc' | 'weekly_mon';
 
-interface GeneratedReportEntry {
-  id: string;
-  filename: string;
-  reportType: ReportType;
-  range: ReportRange;
-  format: ReportFormat;
-  targetsLabel: string;
-  sizeBytes: number;
-  createdAt: string;
-  content: string;
-}
-
-interface ReportScheduleEntry {
-  id: string;
-  title: string;
-  reportType: ReportType;
-  format: ReportFormat;
-  cadence: ScheduleCadence;
-  enabled: boolean;
-  createdAt: string;
-}
+type GeneratedReportEntry = ReportHistoryEntryPayload;
+type ReportScheduleEntry = ReportSchedulePayload;
 
 interface ReportsProps {
   timeRange?: TimeRangeOption;
@@ -221,13 +210,15 @@ export const Reports: React.FC<ReportsProps> = ({ timeRange = '1h' }) => {
   const loadLiveSnapshot = useCallback(async () => {
     setLoading(true);
     const analyticsWindow = rangeFilter === 'all' ? '7d' : rangeFilter;
-    const [anaRes, histRes, netEnvRes, sysRes, invRes, topoRes] = await Promise.all([
+    const [anaRes, histRes, netEnvRes, sysRes, invRes, topoRes, repHistRes, repSchedRes] = await Promise.all([
       fetchAnalyticsSummary(analyticsWindow, 500),
       fetchDiagnosticHistory(1000),
       fetchNetworkEnv(),
       fetchSystemInfo(),
       fetchInventoryNodes(),
       fetchDynamicTopology(),
+      fetchReportHistory(25),
+      fetchReportSchedules(),
     ]);
 
     setLoadError(anaRes.error || histRes.error || invRes.error || null);
@@ -244,6 +235,12 @@ export const Reports: React.FC<ReportsProps> = ({ timeRange = '1h' }) => {
       system: sysRes.data?.system || {},
       refreshedAt: new Date().toISOString(),
     });
+    if (!repHistRes.error) {
+      setHistory(repHistRes.history);
+    }
+    if (!repSchedRes.error) {
+      setSchedules(repSchedRes.schedules);
+    }
     setLoading(false);
   }, [rangeFilter]);
 
@@ -439,62 +436,99 @@ export const Reports: React.FC<ReportsProps> = ({ timeRange = '1h' }) => {
     return `${lines.slice(0, 42).join('\n')}\n… (+${lines.length - 42} more lines)`;
   }, [compiled.content, maskText]);
 
-  const handleGenerateAndDownload = () => {
+  const handleGenerateAndDownload = async () => {
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     const filename = `netpulse_${REPORT_TYPE_META[reportType].slug}_${rangeFilter}_${stamp}.${format}`;
     triggerDirectDownload(filename, compiled.content, format);
 
-    const entry: GeneratedReportEntry = {
+    const targetsLabel =
+      selectedTargets.length === 0 ? 'All targets' : `${selectedTargets.length} selected`;
+
+    const res = await createReportHistoryEntry({
+      filename,
+      reportType,
+      range: rangeFilter,
+      format,
+      targetsLabel,
+      sizeBytes: compiled.sizeBytes,
+      content: compiled.content.slice(0, 250000),
+    });
+
+    const entry: GeneratedReportEntry = res.entry || {
       id: `rep-${Date.now()}`,
       filename,
       reportType,
       range: rangeFilter,
       format,
-      targetsLabel:
-        selectedTargets.length === 0 ? 'All targets' : `${selectedTargets.length} selected`,
+      targetsLabel,
       sizeBytes: compiled.sizeBytes,
       createdAt: new Date().toISOString(),
       content: compiled.content.slice(0, 250000),
     };
-    setHistory((prev) => [entry, ...prev].slice(0, 15));
+    setHistory((prev) => [entry, ...prev].slice(0, 25));
 
     addToast({
-      tone: 'ok',
+      tone: res.error ? 'warn' : 'ok',
       title: 'Report generated and downloaded',
-      description: `Saved ${filename} (${formatByteSize(compiled.sizeBytes)}).`,
+      description: res.error
+        ? `Saved ${filename} (${formatByteSize(compiled.sizeBytes)}), but database history sync failed.`
+        : `Saved ${filename} (${formatByteSize(compiled.sizeBytes)}).`,
     });
   };
 
-  const handleAddSchedule = (e: React.FormEvent) => {
+  const handleAddSchedule = async (e: React.FormEvent) => {
     e.preventDefault();
-    const newSched: ReportScheduleEntry = {
-      id: `sched-${Date.now()}`,
-      title: REPORT_TYPE_META[schedType].title,
+    const title = REPORT_TYPE_META[schedType].title;
+    const res = await createReportSchedule({
+      title,
       reportType: schedType,
       format: schedFormat,
       cadence: schedCadence,
-      enabled: true,
-      createdAt: new Date().toISOString(),
-    };
-    setSchedules((prev) => [newSched, ...prev]);
+    });
+    if (res.error || !res.schedule) {
+      addToast({
+        tone: 'danger',
+        title: 'Unable to save report schedule',
+        description: res.error || 'Gateway database rejected the schedule.',
+      });
+      return;
+    }
+    const created = res.schedule;
+    setSchedules((prev) => [created, ...prev]);
     addToast({
       tone: 'ok',
       title: 'Report schedule created',
-      description: `${newSched.title} (${newSched.format.toUpperCase()}) · ${CADENCE_LABELS[newSched.cadence]}`,
+      description: `${created.title} (${created.format.toUpperCase()}) · ${CADENCE_LABELS[created.cadence]}`,
     });
   };
 
-  const toggleSchedule = (id: string) => {
+  const toggleSchedule = async (id: string) => {
+    const target = schedules.find((s) => s.id === id);
+    if (!target) return;
+    const nextEnabled = !target.enabled;
     setSchedules((prev) =>
-      prev.map((s) => (s.id === id ? { ...s, enabled: !s.enabled } : s))
+      prev.map((s) => (s.id === id ? { ...s, enabled: nextEnabled } : s))
     );
+    const ok = await toggleReportSchedule(id, nextEnabled);
+    if (!ok) {
+      setSchedules((prev) =>
+        prev.map((s) => (s.id === id ? { ...s, enabled: !nextEnabled } : s))
+      );
+      addToast({ tone: 'danger', title: 'Failed to update schedule state' });
+    }
   };
 
-  const confirmDeleteSchedule = () => {
+  const confirmDeleteSchedule = async () => {
     if (!deleteSchedTarget) return;
-    setSchedules((prev) => prev.filter((s) => s.id !== deleteSchedTarget.id));
-    addToast({ tone: 'info', title: `Removed "${deleteSchedTarget.title}" schedule` });
+    const removed = deleteSchedTarget;
     setDeleteSchedTarget(null);
+    const ok = await deleteReportSchedule(removed.id);
+    if (!ok) {
+      addToast({ tone: 'danger', title: 'Failed to remove report schedule' });
+      return;
+    }
+    setSchedules((prev) => prev.filter((s) => s.id !== removed.id));
+    addToast({ tone: 'info', title: `Removed "${removed.title}" schedule` });
   };
 
   return (
@@ -786,7 +820,7 @@ export const Reports: React.FC<ReportsProps> = ({ timeRange = '1h' }) => {
                         description: item.filename,
                       });
                     }}
-                    className="h-8 px-3 rounded-[var(--radius-control)] bg-[var(--surface-2)] border border-[var(--border)] text-[12px] font-medium text-[var(--accent)] hover:bg-[var(--surface-3)] inline-flex items-center gap-1.5 shrink-0"
+                    className="h-10 px-3 rounded-[var(--radius-control)] bg-[var(--surface-2)] border border-[var(--border)] text-[12px] font-medium text-[var(--accent)] hover:bg-[var(--surface-3)] inline-flex items-center gap-1.5 shrink-0"
                   >
                     <Download className="w-3.5 h-3.5" aria-hidden="true" />
                     <span>Download</span>

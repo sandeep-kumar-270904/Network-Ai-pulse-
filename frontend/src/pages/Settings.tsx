@@ -22,7 +22,13 @@ import { Dialog } from '../components/ui/Dialog';
 import { Tooltip } from '../components/ui/Tooltip';
 import { useToast } from '../components/ui/Toast';
 import { useDemoMode } from '../contexts/DemoModeContext';
-import { DEFAULT_API_URL, testGatewayConnection } from '../services/api';
+import {
+  DEFAULT_API_URL,
+  fetchPlatformSettings,
+  setApiBaseUrl,
+  testGatewayConnection,
+  updatePlatformSettings,
+} from '../services/api';
 import { formatRelativeTime, formatTimestampUtc } from '../utils/formatters';
 
 export interface PlatformConfig {
@@ -189,12 +195,56 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   });
 
   useEffect(() => {
+    let active = true;
+    fetchPlatformSettings().then(({ settings }) => {
+      if (!active || !settings) return;
+      const serverCfg: PlatformConfig = {
+        gatewayUrl: settings.gateway_url,
+        pollingIntervalSec: settings.polling_interval_sec,
+        passiveEnumeration: settings.passive_enumeration,
+        manualTargetSelection: settings.manual_target_selection,
+      };
+      setSavedConfig(serverCfg);
+      setConfigVersion(settings.revision);
+      setLastSavedIso(settings.updated_at);
+      try {
+        const hasDraft = Boolean(window.localStorage.getItem(STORAGE_KEYS.draft));
+        window.localStorage.setItem(STORAGE_KEYS.url, serverCfg.gatewayUrl);
+        window.localStorage.setItem(STORAGE_KEYS.polling, String(serverCfg.pollingIntervalSec));
+        window.localStorage.setItem(STORAGE_KEYS.passive, String(serverCfg.passiveEnumeration));
+        window.localStorage.setItem(STORAGE_KEYS.manual, String(serverCfg.manualTargetSelection));
+        window.localStorage.setItem(STORAGE_KEYS.version, String(settings.revision));
+        if (settings.updated_at) {
+          window.localStorage.setItem(STORAGE_KEYS.savedAt, settings.updated_at);
+        }
+        if (!hasDraft) {
+          setForm(serverCfg);
+        }
+      } catch {
+        // Ignore storage restrictions
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
     try {
-      window.localStorage.setItem(STORAGE_KEYS.draft, JSON.stringify(form));
+      const hasChanges =
+        form.gatewayUrl.trim().replace(/\/+$/, '') !== savedConfig.gatewayUrl ||
+        form.pollingIntervalSec !== savedConfig.pollingIntervalSec ||
+        form.passiveEnumeration !== savedConfig.passiveEnumeration ||
+        form.manualTargetSelection !== savedConfig.manualTargetSelection;
+      if (hasChanges) {
+        window.localStorage.setItem(STORAGE_KEYS.draft, JSON.stringify(form));
+      } else {
+        window.localStorage.removeItem(STORAGE_KEYS.draft);
+      }
     } catch {
       // Ignore quota errors
     }
-  }, [form]);
+  }, [form, savedConfig]);
 
   const dirtyFields = useMemo(() => {
     let count = 0;
@@ -296,41 +346,66 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
     setSaveState('saving');
     setSaveErrorMsg(null);
-    await new Promise((r) => setTimeout(r, 220));
+
+    const prevGateway = savedConfig.gatewayUrl;
+    if (normalizedConfig.gatewayUrl !== prevGateway) {
+      setApiBaseUrl(normalizedConfig.gatewayUrl);
+    }
+
+    const res = await updatePlatformSettings({
+      gateway_url: normalizedConfig.gatewayUrl,
+      polling_interval_sec: normalizedConfig.pollingIntervalSec,
+      passive_enumeration: normalizedConfig.passiveEnumeration,
+      manual_target_selection: normalizedConfig.manualTargetSelection,
+    });
+
+    if (res.error || !res.settings) {
+      if (normalizedConfig.gatewayUrl !== prevGateway) {
+        setApiBaseUrl(prevGateway);
+      }
+      setSaveState('error');
+      setSaveErrorMsg(res.error || 'Unable to persist platform settings to gateway database.');
+      return;
+    }
+
+    const persistedCfg: PlatformConfig = {
+      gatewayUrl: res.settings.gateway_url,
+      pollingIntervalSec: res.settings.polling_interval_sec,
+      passiveEnumeration: res.settings.passive_enumeration,
+      manualTargetSelection: res.settings.manual_target_selection,
+    };
+    const nextRev = res.settings.revision;
+    const savedAt = res.settings.updated_at || new Date().toISOString();
 
     try {
-      const nextRev = configVersion + 1;
-      const nowIso = new Date().toISOString();
-
-      window.localStorage.setItem(STORAGE_KEYS.url, normalizedConfig.gatewayUrl);
-      window.localStorage.setItem(STORAGE_KEYS.polling, String(normalizedConfig.pollingIntervalSec));
-      window.localStorage.setItem(STORAGE_KEYS.passive, String(normalizedConfig.passiveEnumeration));
-      window.localStorage.setItem(STORAGE_KEYS.manual, String(normalizedConfig.manualTargetSelection));
-      window.localStorage.setItem(STORAGE_KEYS.savedAt, nowIso);
+      window.localStorage.setItem(STORAGE_KEYS.url, persistedCfg.gatewayUrl);
+      window.localStorage.setItem(STORAGE_KEYS.polling, String(persistedCfg.pollingIntervalSec));
+      window.localStorage.setItem(STORAGE_KEYS.passive, String(persistedCfg.passiveEnumeration));
+      window.localStorage.setItem(STORAGE_KEYS.manual, String(persistedCfg.manualTargetSelection));
+      window.localStorage.setItem(STORAGE_KEYS.savedAt, savedAt);
       window.localStorage.setItem(STORAGE_KEYS.version, String(nextRev));
       window.localStorage.removeItem(STORAGE_KEYS.draft);
-
-      setSavedConfig(normalizedConfig);
-      setForm(normalizedConfig);
-      setConfigVersion(nextRev);
-      setLastSavedIso(nowIso);
-      setSaveState('saved');
-      onConfigSaved?.(normalizedConfig);
-
-      addToast({
-        tone: 'ok',
-        title: `Settings applied (revision v${nextRev})`,
-        description: `Polling every ${normalizedConfig.pollingIntervalSec}s at ${normalizedConfig.gatewayUrl}.`,
-      });
-
-      window.setTimeout(() => {
-        setSaveState('idle');
-      }, 1400);
     } catch {
-      setSaveState('error');
-      setSaveErrorMsg('Unable to persist settings in browser storage.');
+      // Ignore localStorage restrictions; SQLite persistence already succeeded
     }
-  }, [hasValidationError, isDirty, form, urlValidation.normalized, configVersion, onConfigSaved, addToast]);
+
+    setSavedConfig(persistedCfg);
+    setForm(persistedCfg);
+    setConfigVersion(nextRev);
+    setLastSavedIso(savedAt);
+    setSaveState('saved');
+    onConfigSaved?.(persistedCfg);
+
+    addToast({
+      tone: 'ok',
+      title: `Settings applied and persisted (revision v${nextRev})`,
+      description: `Polling every ${persistedCfg.pollingIntervalSec}s at ${persistedCfg.gatewayUrl}.`,
+    });
+
+    window.setTimeout(() => {
+      setSaveState('idle');
+    }, 1400);
+  }, [hasValidationError, isDirty, form, savedConfig.gatewayUrl, urlValidation.normalized, onConfigSaved, addToast]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

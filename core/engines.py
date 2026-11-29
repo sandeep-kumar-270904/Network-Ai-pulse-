@@ -1146,3 +1146,249 @@ def delete_inventory_node(node_id: str) -> bool:
         cur = conn.execute("DELETE FROM inventory_nodes WHERE id = ?", (node_id,))
         conn.commit()
         return cur.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
+# 7. Platform Settings & Reports Persistence Engine (SQLite)
+# ---------------------------------------------------------------------------
+DEFAULT_GATEWAY_URL = "http://127.0.0.1:8000"
+
+
+def _row_to_platform_settings(row: sqlite3.Row) -> Dict[str, Any]:
+    return {
+        "gateway_url": str(row["gateway_url"]),
+        "polling_interval_sec": int(row["polling_interval_sec"]),
+        "passive_enumeration": bool(row["passive_enumeration"]),
+        "manual_target_selection": bool(row["manual_target_selection"]),
+        "revision": int(row["revision"]),
+        "updated_at": row["updated_at"],
+    }
+
+
+def _validate_gateway_url(raw_url: str) -> str:
+    clean = (raw_url or "").strip().rstrip("/")
+    if not clean or not (clean.startswith("http://") or clean.startswith("https://")):
+        raise ValueError("Gateway URL must start with http:// or https://")
+    return clean
+
+
+def get_platform_settings() -> Dict[str, Any]:
+    """Return persisted platform settings singleton from SQLite, seeding baseline if needed."""
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM platform_settings WHERE id = 1").fetchone()
+        if row is None:
+            conn.execute(
+                """
+                INSERT INTO platform_settings
+                    (id, gateway_url, polling_interval_sec, passive_enumeration, manual_target_selection, revision, updated_at)
+                VALUES (1, ?, 5, 1, 1, 1, NULL)
+                """,
+                (DEFAULT_GATEWAY_URL,),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM platform_settings WHERE id = 1").fetchone()
+        return _row_to_platform_settings(row)
+
+
+def save_platform_settings(
+    gateway_url: str,
+    polling_interval_sec: int,
+    passive_enumeration: bool,
+    manual_target_selection: bool,
+) -> Dict[str, Any]:
+    """Validate and persist updated platform settings to SQLite with incremented revision."""
+    clean_url = _validate_gateway_url(gateway_url)
+    clamped_poll = max(2, min(int(polling_interval_sec), 30))
+    now = _utc_now()
+    current = get_platform_settings()
+    next_rev = int(current["revision"]) + 1
+
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            UPDATE platform_settings
+            SET gateway_url = ?,
+                polling_interval_sec = ?,
+                passive_enumeration = ?,
+                manual_target_selection = ?,
+                revision = ?,
+                updated_at = ?
+            WHERE id = 1
+            """,
+            (
+                clean_url,
+                clamped_poll,
+                1 if passive_enumeration else 0,
+                1 if manual_target_selection else 0,
+                next_rev,
+                now,
+            ),
+        )
+        conn.commit()
+
+    log_event(
+        "info",
+        "Platform Settings",
+        f"Updated platform configuration (revision v{next_rev}, polling {clamped_poll}s).",
+    )
+    return get_platform_settings()
+
+
+def reset_platform_settings() -> Dict[str, Any]:
+    """Reset persisted platform settings back to safe factory defaults."""
+    return save_platform_settings(
+        gateway_url=DEFAULT_GATEWAY_URL,
+        polling_interval_sec=5,
+        passive_enumeration=True,
+        manual_target_selection=True,
+    )
+
+
+def get_report_history(limit: int = 25) -> List[Dict[str, Any]]:
+    """Return generated report audit records ordered newest-first."""
+    safe_limit = max(1, min(int(limit), 100))
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT * FROM report_history ORDER BY created_at DESC LIMIT ?",
+            (safe_limit,),
+        ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "filename": r["filename"],
+                "reportType": r["report_type"],
+                "range": r["range_filter"],
+                "format": r["format"],
+                "targetsLabel": r["targets_label"],
+                "sizeBytes": int(r["size_bytes"]),
+                "createdAt": r["created_at"],
+                "content": r["content"],
+            }
+            for r in rows
+        ]
+
+
+def save_report_entry(
+    filename: str,
+    report_type: str,
+    range_filter: str,
+    fmt: str,
+    targets_label: str,
+    size_bytes: int,
+    content: str,
+) -> Dict[str, Any]:
+    """Persist an exported report entry in SQLite and retain up to 25 most recent items."""
+    entry_id = f"rep-{int(time.time() * 1000)}"
+    created_at = _utc_now()
+    bounded_content = (content or "")[:250_000]
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT INTO report_history
+                (id, filename, report_type, range_filter, format, targets_label, size_bytes, created_at, content)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                entry_id,
+                filename.strip(),
+                report_type,
+                range_filter,
+                fmt,
+                targets_label,
+                max(0, int(size_bytes)),
+                created_at,
+                bounded_content,
+            ),
+        )
+        conn.execute(
+            """
+            DELETE FROM report_history
+            WHERE id NOT IN (
+                SELECT id FROM report_history ORDER BY created_at DESC LIMIT 25
+            )
+            """
+        )
+        conn.commit()
+    return {
+        "id": entry_id,
+        "filename": filename.strip(),
+        "reportType": report_type,
+        "range": range_filter,
+        "format": fmt,
+        "targetsLabel": targets_label,
+        "sizeBytes": max(0, int(size_bytes)),
+        "createdAt": created_at,
+        "content": bounded_content,
+    }
+
+
+def delete_report_entry(report_id: str) -> bool:
+    with sqlite3.connect(DB_PATH) as conn:
+        cur = conn.execute("DELETE FROM report_history WHERE id = ?", (report_id,))
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def get_report_schedules() -> List[Dict[str, Any]]:
+    """Return configured recurring report delivery rules from SQLite."""
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("SELECT * FROM report_schedules ORDER BY created_at DESC").fetchall()
+        return [
+            {
+                "id": r["id"],
+                "title": r["title"],
+                "reportType": r["report_type"],
+                "format": r["format"],
+                "cadence": r["cadence"],
+                "enabled": bool(r["enabled"]),
+                "createdAt": r["created_at"],
+            }
+            for r in rows
+        ]
+
+
+def create_report_schedule(title: str, report_type: str, fmt: str, cadence: str) -> Dict[str, Any]:
+    """Create a recurring report delivery rule in SQLite."""
+    sched_id = f"sched-{int(time.time() * 1000)}"
+    created_at = _utc_now()
+    clean_title = title.strip()
+    if not clean_title:
+        raise ValueError("Report schedule title is required.")
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT INTO report_schedules (id, title, report_type, format, cadence, enabled, created_at)
+            VALUES (?, ?, ?, ?, ?, 1, ?)
+            """,
+            (sched_id, clean_title, report_type, fmt, cadence, created_at),
+        )
+        conn.commit()
+    return {
+        "id": sched_id,
+        "title": clean_title,
+        "reportType": report_type,
+        "format": fmt,
+        "cadence": cadence,
+        "enabled": True,
+        "createdAt": created_at,
+    }
+
+
+def toggle_report_schedule(schedule_id: str, enabled: bool) -> bool:
+    with sqlite3.connect(DB_PATH) as conn:
+        cur = conn.execute(
+            "UPDATE report_schedules SET enabled = ? WHERE id = ?",
+            (1 if enabled else 0, schedule_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def delete_report_schedule(schedule_id: str) -> bool:
+    with sqlite3.connect(DB_PATH) as conn:
+        cur = conn.execute("DELETE FROM report_schedules WHERE id = ?", (schedule_id,))
+        conn.commit()
+        return cur.rowcount > 0

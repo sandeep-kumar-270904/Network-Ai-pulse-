@@ -1,35 +1,51 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, Suspense, lazy } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { AlertTriangle, RefreshCw, Activity, CheckCircle2, ArrowUpRight } from 'lucide-react';
 import { Sidebar } from './components/layout/Sidebar';
 import { TopBar, TimeRangeOption } from './components/layout/TopBar';
 import { CommandPalette } from './components/ui/CommandPalette';
+import { Skeleton } from './components/ui/Skeleton';
 import { ToastProvider } from './components/ui/Toast';
 import { ThemeMode } from './components/ui/ThemeToggle';
 import { DemoModeProvider, useDemoMode } from './contexts/DemoModeContext';
 import { formatTimestampUtc } from './utils/formatters';
-import { Overview } from './pages/Overview';
-import { Diagnostics } from './pages/Diagnostics';
-import { Topology } from './pages/Topology';
-import { Inventory } from './pages/Inventory';
-import { Performance } from './pages/Performance';
-import { Automation } from './pages/Automation';
-import { AIAnalysis } from './pages/AIAnalysis';
-import { Alerts } from './pages/Alerts';
-import { TestHistory } from './pages/History';
-import { Analytics } from './pages/Analytics';
-import { Reports } from './pages/Reports';
-import { SystemInfoPage } from './pages/SystemInfo';
-import { SettingsPage, PlatformConfig } from './pages/Settings';
-import { DesignSystemPage } from './pages/DesignSystem';
+import type { PlatformConfig } from './pages/Settings';
 import {
   fetchHealth,
-  fetchSystemInfo,
   fetchNetworkEnv,
+  fetchPlatformSettings,
+  fetchSystemInfo,
   getStoredGatewayUrl,
   setApiBaseUrl,
 } from './services/api';
 import { HealthResponse, GlobalHealthLevel } from './types';
+
+const Overview = lazy(() => import('./pages/Overview').then((m) => ({ default: m.Overview })));
+const Diagnostics = lazy(() => import('./pages/Diagnostics').then((m) => ({ default: m.Diagnostics })));
+const Topology = lazy(() => import('./pages/Topology').then((m) => ({ default: m.Topology })));
+const Inventory = lazy(() => import('./pages/Inventory').then((m) => ({ default: m.Inventory })));
+const Performance = lazy(() => import('./pages/Performance').then((m) => ({ default: m.Performance })));
+const Automation = lazy(() => import('./pages/Automation').then((m) => ({ default: m.Automation })));
+const AIAnalysis = lazy(() => import('./pages/AIAnalysis').then((m) => ({ default: m.AIAnalysis })));
+const Alerts = lazy(() => import('./pages/Alerts').then((m) => ({ default: m.Alerts })));
+const TestHistory = lazy(() => import('./pages/History').then((m) => ({ default: m.TestHistory })));
+const Analytics = lazy(() => import('./pages/Analytics').then((m) => ({ default: m.Analytics })));
+const Reports = lazy(() => import('./pages/Reports').then((m) => ({ default: m.Reports })));
+const SystemInfoPage = lazy(() => import('./pages/SystemInfo').then((m) => ({ default: m.SystemInfoPage })));
+const SettingsPage = lazy(() => import('./pages/Settings').then((m) => ({ default: m.SettingsPage })));
+const DesignSystemPage = lazy(() => import('./pages/DesignSystem').then((m) => ({ default: m.DesignSystemPage })));
+
+const RouteFallback: React.FC = () => (
+  <div className="space-y-6" aria-busy="true" aria-label="Loading view">
+    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <Skeleton className="h-24 w-full" />
+      <Skeleton className="h-24 w-full" />
+      <Skeleton className="h-24 w-full" />
+      <Skeleton className="h-24 w-full" />
+    </div>
+    <Skeleton className="h-64 w-full" />
+  </div>
+);
 
 const SIDEBAR_STORAGE_KEY = 'netpulse_sidebar_collapsed';
 const THEME_STORAGE_KEY = 'netpulse_theme';
@@ -241,6 +257,29 @@ const AppLayout: React.FC = () => {
   }, [pollTelemetry]);
 
   useEffect(() => {
+    let active = true;
+    fetchPlatformSettings().then(({ settings }) => {
+      if (!active || !settings) return;
+      const poll = Math.max(2, Math.min(30, Number(settings.polling_interval_sec || 5)));
+      setPollingSec(poll);
+      try {
+        window.localStorage.setItem('netpulse_polling_sec', String(poll));
+        window.localStorage.setItem('netpulse_passive_only', String(settings.passive_enumeration));
+        window.localStorage.setItem('netpulse_confirm_probes', String(settings.manual_target_selection));
+        window.localStorage.setItem('netpulse_settings_rev', String(settings.revision));
+        if (settings.updated_at) {
+          window.localStorage.setItem('netpulse_settings_saved_at', settings.updated_at);
+        }
+      } catch {
+        // Ignore storage restrictions
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
     pollTelemetry();
     const interval = window.setInterval(pollTelemetry, pollingSec * 1000);
     return () => window.clearInterval(interval);
@@ -436,59 +475,61 @@ const AppLayout: React.FC = () => {
             </div>
           )}
 
-          <Routes>
-            <Route
-              path="/"
-              element={
-                <Overview
-                  backendOnline={backendOnline}
-                  gatewayLatencyMs={gatewayLatencyMs}
-                  health={healthData}
-                  system={systemData}
-                  networkEnv={networkEnvData}
-                  timeRange={timeRange}
-                  theme={theme}
-                />
-              }
-            />
-            <Route path="/diagnostics" element={<Diagnostics />} />
-            <Route path="/topology" element={<Topology theme={theme} timeRange={timeRange} />} />
-            <Route path="/inventory" element={<Inventory networkEnv={networkEnvData} />} />
-            <Route path="/performance" element={<Performance theme={theme} />} />
-            <Route path="/automation" element={<Automation />} />
-            <Route path="/ai-analysis" element={<AIAnalysis theme={theme} />} />
-            <Route path="/alerts" element={<Alerts />} />
-            <Route path="/history" element={<TestHistory />} />
-            <Route path="/analytics" element={<Analytics timeRange={timeRange} theme={theme} />} />
-            <Route path="/reports" element={<Reports timeRange={timeRange} />} />
-            <Route
-              path="/system"
-              element={
-                <SystemInfoPage
-                  system={systemData}
-                  networkEnv={networkEnvData}
-                  backendOnline={backendOnline}
-                />
-              }
-            />
-            <Route
-              path="/settings"
-              element={
-                <SettingsPage
-                  backendOnline={backendOnline}
-                  gatewayLatencyMs={gatewayLatencyMs}
-                  sidebarCollapsed={collapsed}
-                  onConfigSaved={handleSettingsSaved}
-                  onRetryGateway={handleManualRefresh}
-                />
-              }
-            />
-            <Route
-              path="/design-system"
-              element={<DesignSystemPage theme={theme} onToggleTheme={toggleTheme} />}
-            />
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
+          <Suspense fallback={<RouteFallback />}>
+            <Routes>
+              <Route
+                path="/"
+                element={
+                  <Overview
+                    backendOnline={backendOnline}
+                    gatewayLatencyMs={gatewayLatencyMs}
+                    health={healthData}
+                    system={systemData}
+                    networkEnv={networkEnvData}
+                    timeRange={timeRange}
+                    theme={theme}
+                  />
+                }
+              />
+              <Route path="/diagnostics" element={<Diagnostics />} />
+              <Route path="/topology" element={<Topology theme={theme} timeRange={timeRange} />} />
+              <Route path="/inventory" element={<Inventory networkEnv={networkEnvData} />} />
+              <Route path="/performance" element={<Performance theme={theme} />} />
+              <Route path="/automation" element={<Automation />} />
+              <Route path="/ai-analysis" element={<AIAnalysis theme={theme} />} />
+              <Route path="/alerts" element={<Alerts />} />
+              <Route path="/history" element={<TestHistory />} />
+              <Route path="/analytics" element={<Analytics timeRange={timeRange} theme={theme} />} />
+              <Route path="/reports" element={<Reports timeRange={timeRange} />} />
+              <Route
+                path="/system"
+                element={
+                  <SystemInfoPage
+                    system={systemData}
+                    networkEnv={networkEnvData}
+                    backendOnline={backendOnline}
+                  />
+                }
+              />
+              <Route
+                path="/settings"
+                element={
+                  <SettingsPage
+                    backendOnline={backendOnline}
+                    gatewayLatencyMs={gatewayLatencyMs}
+                    sidebarCollapsed={collapsed}
+                    onConfigSaved={handleSettingsSaved}
+                    onRetryGateway={handleManualRefresh}
+                  />
+                }
+              />
+              <Route
+                path="/design-system"
+                element={<DesignSystemPage theme={theme} onToggleTheme={toggleTheme} />}
+              />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </Suspense>
         </main>
       </div>
 
