@@ -444,4 +444,5 @@ python -m uvicorn backend.main:app --host 0.0.0.0 --port 8000 --workers 1
   - [INTERVIEW_PREPARATION.md](./INTERVIEW_PREPARATION.md) — Technical pitches, demo script, and deep scenario/cross-question Q&A
   - [TESTING_GUIDE.md](./TESTING_GUIDE.md) — Automated test suite breakdown, QA procedures, and troubleshooting
   - [PROJECT_REVIEW.md](./PROJECT_REVIEW.md) — 6-perspective architectural critique, scoring, and prioritized backlog
+  - [WIRELESS_ENGINEERING_AND_EXPERIMENTS.md](./WIRELESS_ENGINEERING_AND_EXPERIMENTS.md) — Wireless Network System Engineer concept audit, 8 reproducible experiments, and RF/telemetry interview Q&A
   - [CHANGELOG.md](./CHANGELOG.md) — Phase-by-phase engineering record
